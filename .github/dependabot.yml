@@ -1,0 +1,18 @@
+version: 2
+updates:
+  # yggstack, Caddy, Alpine and the Pebble test CA.
+  # Patch updates are not ignored: yggstack releases are 1.0.x.
+  - package-ecosystem: "docker-compose"
+    directories:
+      - "/"
+      - "/tests"
+    open-pull-requests-limit: 1
+    schedule:
+      interval: "weekly"
+
+  # Actions used by the workflows
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    open-pull-requests-limit: 1
+    schedule:
+      interval: "weekly"
