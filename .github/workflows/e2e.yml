@@ -1,0 +1,42 @@
+name: e2e
+
+# Brings up docker-compose.yml and checks every transport, the wss endpoint
+# and the public peers discovery (see tests/e2e.py).
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve the test domain to localhost
+        run: echo "127.0.0.1 ygg.test" | sudo tee -a /etc/hosts
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Run e2e test
+        run: |
+          python tests/e2e.py \
+            --workdir "${RUNNER_TEMP}/deployment" \
+            --artifacts "${RUNNER_TEMP}/artifacts"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e
+          path: ${{ runner.temp }}/artifacts
+          if-no-files-found: ignore

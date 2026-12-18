@@ -1,0 +1,755 @@
+name: yggdrasil-public-peer
+
+# Settings shared by every service, see .env
+x-environment: &environment
+  YGG_ADDR: ${YGG_ADDR:-}
+  YGG_PRIV_KEY: ${YGG_PRIV_KEY:-}
+  YGG_PORT_TLS: ${YGG_PORT_TLS-8443}
+  YGG_PORT_QUIC: ${YGG_PORT_QUIC-8443}
+  YGG_PORT_TCP: ${YGG_PORT_TCP-}
+  YGG_PORT_WSS: ${YGG_PORT_WSS:-443}
+  YGG_WS_PATH: ${YGG_WS_PATH:-/ygg}
+  YGG_WS_INTERNAL_PORT: ${YGG_WS_INTERNAL_PORT:-18080}
+  YGG_SOCKS_PORT: ${YGG_SOCKS_PORT:-18081}
+  YGG_PEERS: ${YGG_PEERS:-}
+  YGGPEERS_INSTANCES: ${YGGPEERS_INSTANCES:-}
+  YGGPEERS_COUNT: ${YGGPEERS_COUNT:-3}
+  YGGPEERS_CHECK_INTERVAL: ${YGGPEERS_CHECK_INTERVAL:-30}
+  YGGPEERS_RERANK_INTERVAL: ${YGGPEERS_RERANK_INTERVAL:-7}
+  YGG_NODEINFO: ${YGG_NODEINFO:-}
+  YGG_NODEINFO_PRIVACY: ${YGG_NODEINFO_PRIVACY:-false}
+
+services:
+  # 0. Validates .env, keeps the private key and generates the node configuration
+  init:
+    image: alpine:3.23
+    environment: *environment
+    configs:
+      - source: init
+        target: /scripts/init.sh
+    entrypoint: ["/bin/sh", "/scripts/init.sh"]
+    volumes:
+      - ./ygg_state:/state
+      - ygg_config:/config
+
+  # 1. Yggdrasil node (yggstack: no TUN device, no extra capabilities).
+  #    Listens for tls/quic/tcp peerings on the host, and for WebSocket peerings
+  #    on 127.0.0.1 behind Caddy. The SOCKS proxy on 127.0.0.1 lets the
+  #    discovery service reach yggpeers instances inside Yggdrasil.
+  yggdrasil:
+    image: ghcr.io/yggdrasil-network/yggstack:1.0.7
+    network_mode: host
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    command:
+      - -useconffile
+      - /config/yggdrasil.conf
+      - -socks
+      - 127.0.0.1:${YGG_SOCKS_PORT:-18081}
+    volumes:
+      - ygg_config:/config:ro
+      - ygg_run:/run/yggdrasil
+    restart: unless-stopped
+
+  # 2. Caddy: Let's Encrypt certificate and wss:// -> ws:// for the node
+  caddy:
+    image: caddy:2.11
+    network_mode: host
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+
+  # 3. Public peers discovery from yggpeers instances (YGGPEERS_INSTANCES)
+  peers:
+    image: alpine:3.23
+    network_mode: host
+    depends_on:
+      yggdrasil:
+        condition: service_started
+    environment: *environment
+    configs:
+      - source: peers
+        target: /scripts/peers.sh
+    entrypoint: ["/bin/sh", "/scripts/peers.sh"]
+    volumes:
+      - ./ygg_state:/state
+      - ygg_run:/run/yggdrasil
+    restart: on-failure
+
+  # Ready-to-use peer URIs, one per line:
+  #   YGGDRASIL_PEER <tls|quic|tcp|wss> <uri>
+  #   YGGDRASIL_NODE <public_key|address> <value>
+  # Printed to the logs (docker compose logs addresses) and saved to ./addresses.txt
+  addresses:
+    image: alpine:3.23
+    depends_on:
+      yggdrasil:
+        condition: service_started
+    environment: *environment
+    configs:
+      - source: addresses
+        target: /scripts/addresses.sh
+    entrypoint: ["/bin/sh", "/scripts/addresses.sh"]
+    volumes:
+      - ygg_run:/run/yggdrasil
+      - ./:/deploy
+
+configs:
+  # Caddy configuration, generated from .env on every `docker compose up`
+  caddyfile:
+    content: |
+      {
+      	acme_ca ${ACME_CA:-https://acme-v02.api.letsencrypt.org/directory}
+      	https_port ${YGG_PORT_WSS:-443}
+      }
+
+      ${YGG_ADDR:-localhost} {
+      	handle ${YGG_WS_PATH:-/ygg} {
+      		reverse_proxy 127.0.0.1:${YGG_WS_INTERNAL_PORT:-18080}
+      	}
+      	handle {
+      		respond 404
+      	}
+      }
+
+  init:
+    content: |
+      #!/bin/sh
+      # Validates .env and generates the node configuration on every `docker compose up`.
+      # The private key is taken from YGG_PRIV_KEY or, when it is empty, generated once
+      # and kept in ./ygg_state/private_key.
+      set -eu
+
+      fail() {
+          echo "Error: $$*" >&2
+          exit 1
+      }
+
+      apk add --no-cache jq openssl > /dev/null
+
+      is_port() {
+          case "$$1" in
+              '' | *[!0-9]*) return 1 ;;
+          esac
+          [ "$$1" -ge 1 ] && [ "$$1" -le 65535 ]
+      }
+
+      # $$1 name, $$2 value, $$3 min, $$4 max
+      check_int() {
+          case "$$2" in
+              '' | *[!0-9]*) fail "$$1 must be an integer from $$3 to $$4, got '$$2'" ;;
+          esac
+          [ "$$2" -ge "$$3" ] && [ "$$2" -le "$$4" ] || fail "$$1 must be an integer from $$3 to $$4, got '$$2'"
+      }
+
+      # Returns 0 if the http(s) URL $$1 points into Yggdrasil: an IPv6 literal from
+      # 200::/7 or a <public key>.pk.ygg name (resolved by yggstack itself)
+      is_ygg_url() {
+          case "$$1" in
+              http://\[[23][0-9a-fA-F][0-9a-fA-F]:* | https://\[[23][0-9a-fA-F][0-9a-fA-F]:*) return 0 ;;
+              http://*.pk.ygg | http://*.pk.ygg[:/]* | https://*.pk.ygg | https://*.pk.ygg[:/]*) return 0 ;;
+          esac
+          return 1
+      }
+
+      # --- Validation ---------------------------------------------------------------
+
+      [ -n "$$YGG_ADDR" ] || fail "YGG_ADDR is required"
+      if printf '%s' "$$YGG_ADDR" | grep -q '[[:space:]/]'; then
+          fail "YGG_ADDR must be a bare domain name or IP address, got '$$YGG_ADDR'"
+      fi
+
+      for var in YGG_PORT_TLS YGG_PORT_QUIC YGG_PORT_TCP; do
+          eval "val=\$${$$var}"
+          [ -z "$$val" ] || is_port "$$val" || fail "$$var must be a port number or empty, got '$$val'"
+      done
+      is_port "$$YGG_PORT_WSS" || fail "YGG_PORT_WSS must be a port number, got '$$YGG_PORT_WSS'"
+      is_port "$$YGG_WS_INTERNAL_PORT" || fail "YGG_WS_INTERNAL_PORT must be a port number, got '$$YGG_WS_INTERNAL_PORT'"
+      is_port "$$YGG_SOCKS_PORT" || fail "YGG_SOCKS_PORT must be a port number, got '$$YGG_SOCKS_PORT'"
+
+      case "$$YGG_WS_PATH" in
+          /*) ;;
+          *) fail "YGG_WS_PATH must start with /, got '$$YGG_WS_PATH'" ;;
+      esac
+      if printf '%s' "$$YGG_WS_PATH" | grep -q '[[:space:]*?#{}]'; then
+          fail "YGG_WS_PATH must be a plain path, got '$$YGG_WS_PATH'"
+      fi
+
+      for peer in $$YGG_PEERS; do
+          case "$$peer" in
+              tcp://* | tls://* | quic://* | ws://* | wss://* | socks://* | sockstls://* | unix://*) ;;
+              *) fail "Invalid peer URI in YGG_PEERS: '$$peer'" ;;
+          esac
+      done
+
+      if [ -n "$$YGGPEERS_INSTANCES" ]; then
+          clearnet=0
+          for instance in $$YGGPEERS_INSTANCES; do
+              case "$$instance" in
+                  http://?* | https://?*) ;;
+                  *) fail "Invalid URL in YGGPEERS_INSTANCES: '$$instance', expected http(s)://host[/path]" ;;
+              esac
+              is_ygg_url "$$instance" || clearnet=1
+          done
+          # An instance inside Yggdrasil is reachable only once the node has a peer
+          if [ "$$clearnet" = 0 ] && [ -z "$$YGG_PEERS" ]; then
+              fail "all YGGPEERS_INSTANCES are Yggdrasil addresses: set YGG_PEERS so that the node can reach them, or add a clearnet instance"
+          fi
+          check_int YGGPEERS_COUNT "$$YGGPEERS_COUNT" 1 10
+          check_int YGGPEERS_CHECK_INTERVAL "$$YGGPEERS_CHECK_INTERVAL" 1 1440
+          check_int YGGPEERS_RERANK_INTERVAL "$$YGGPEERS_RERANK_INTERVAL" 1 90
+      fi
+
+      if [ -n "$$YGG_NODEINFO" ]; then
+          printf '%s' "$$YGG_NODEINFO" | jq -e 'type == "object"' > /dev/null 2>&1 \
+              || fail "YGG_NODEINFO must be a JSON object, e.g. {\"name\":\"example\"}"
+      fi
+      case "$$YGG_NODEINFO_PRIVACY" in
+          true | false) ;;
+          *) fail "YGG_NODEINFO_PRIVACY must be true or false, got '$$YGG_NODEINFO_PRIVACY'" ;;
+      esac
+
+      # --- Private key -------------------------------------------------------------
+
+      mkdir -p /state
+      if [ -n "$$YGG_PRIV_KEY" ]; then
+          KEY=$$(printf '%s' "$$YGG_PRIV_KEY" | tr 'A-F' 'a-f')
+          echo "Using the private key from YGG_PRIV_KEY"
+      elif [ -s /state/private_key ]; then
+          KEY=$$(tr -d ' \n' < /state/private_key)
+          echo "Using the private key from ./ygg_state/private_key"
+      else
+          echo "Generating a new private key in ./ygg_state/private_key"
+          openssl genpkey -algorithm ed25519 -out /tmp/key.pem
+          # Yggdrasil keeps an ed25519 private key as seed || public key, 64 bytes in hex.
+          # The DER encodings end with the 32-byte seed and the 32-byte public key.
+          SEED=$$(openssl pkey -in /tmp/key.pem -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
+          PUB=$$(openssl pkey -in /tmp/key.pem -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
+          rm -f /tmp/key.pem
+          KEY="$$SEED$$PUB"
+          (umask 077 && echo "$$KEY" > /state/private_key)
+      fi
+      case "$$KEY" in
+          *[!0-9a-f]*) fail "the private key must be 128 hex digits" ;;
+      esac
+      [ "$${#KEY}" = 128 ] || fail "the private key must be 128 hex digits, got $${#KEY}"
+
+      # --- Configuration ------------------------------------------------------------
+
+      # Peers picked by the discovery service last time, so that a restart does not
+      # start from scratch (they are reconciled again on the next discovery run)
+      AUTO_PEERS=""
+      if [ -n "$$YGGPEERS_INSTANCES" ] && [ -s /state/auto_peers ]; then
+          AUTO_PEERS=$$(cat /state/auto_peers)
+      fi
+
+      NODEINFO=$${YGG_NODEINFO:-}
+      [ -n "$$NODEINFO" ] || NODEINFO='{}'
+
+      mkdir -p /config
+      jq -n \
+          --arg key "$$KEY" \
+          --arg peers "$$YGG_PEERS $$AUTO_PEERS" \
+          --arg tls "$$YGG_PORT_TLS" \
+          --arg quic "$$YGG_PORT_QUIC" \
+          --arg tcp "$$YGG_PORT_TCP" \
+          --arg ws "$$YGG_WS_INTERNAL_PORT" \
+          --arg nodeinfo "$$NODEINFO" \
+          --argjson privacy "$$YGG_NODEINFO_PRIVACY" \
+          '{
+              PrivateKey: $$key,
+              Peers: ($$peers | [splits("\\s+")] | map(select(. != "")) | unique),
+              Listen: [
+                  (if $$tls != "" then "tls://:\($$tls)" else empty end),
+                  (if $$quic != "" then "quic://:\($$quic)" else empty end),
+                  (if $$tcp != "" then "tcp://:\($$tcp)" else empty end),
+                  "ws://127.0.0.1:\($$ws)?origin=*"
+              ],
+              AdminListen: "unix:///run/yggdrasil/admin.sock",
+              MulticastInterfaces: [],
+              IfName: "none",
+              NodeInfo: ($$nodeinfo | fromjson),
+              NodeInfoPrivacy: $$privacy
+          }' > /config/yggdrasil.conf.new
+      chmod 600 /config/yggdrasil.conf.new
+      mv /config/yggdrasil.conf.new /config/yggdrasil.conf
+
+      jq '{Peers, Listen}' /config/yggdrasil.conf
+
+  peers:
+    content: |
+      #!/bin/sh
+      # Automatic discovery of public Yggdrasil peers (port of YggMesh's
+      # yggmesh-fetch-peers to Docker).
+      #
+      # Candidates come from yggpeers instances (YGGPEERS_INSTANCES), are filtered
+      # by majority vote, ranked by ping, and the best ones are applied at runtime
+      # through the admin socket: the node is never restarted, so inbound peers are
+      # not dropped. The chosen peers are saved to ./ygg_state/auto_peers, which the
+      # init service puts into the configuration of the next start.
+      #
+      # Every YGGPEERS_CHECK_INTERVAL minutes:
+      #   1. target = YGGPEERS_COUNT - number of YGG_PEERS. target <= 0: nothing to do.
+      #   2. Decide whether to reselect:
+      #        - last selection older than YGGPEERS_RERANK_INTERVAL days: reselect,
+      #          after a random 0-600 s pause so that nodes do not hit the API together;
+      #        - number of auto peers differs from target: reselect;
+      #        - otherwise ask the socket which auto peers are up. A peer that is down
+      #          is re-checked once after 30 s; if still down it goes to the blacklist
+      #          and we reselect. If all are up: nothing to do.
+      #   3. Fetch up peers (tls/quic/tcp only) from every instance. Instances inside
+      #      Yggdrasil (http://[2xx:...] or <key>.pk.ygg) are reached through the
+      #      node's SOCKS proxy. R is the number of instances that returned something.
+      #      R == 0: keep the current peers and retry in a minute (on a cold start the
+      #      Yggdrasil instances become reachable once a peer is up).
+      #   4. Keep URIs reported by at least floor(R/2)+1 instances (majority vote).
+      #   5. Normalize: drop this node itself (YGG_ADDR) and the hosts of YGG_PEERS,
+      #      one URI per host (tls > quic > tcp), drop IPv6 literals when there is no
+      #      IPv6 default route, drop blacklisted URIs unless that leaves fewer than
+      #      target candidates.
+      #   6. Ping every candidate (3 probes, 16 in parallel), sort by average rtt
+      #      (silent hosts are ranked last), take the top target.
+      #   7. Apply: removePeer for peers that left and addPeer for new ones, then
+      #      rewrite ./ygg_state/auto_peers.
+      #
+      # The blacklist and the time of the last selection live in /tmp and are
+      # cleared when the container restarts, which is intended.
+
+      ADMIN_SOCK="/run/yggdrasil/admin.sock"
+      AUTO_PEERS="/state/auto_peers"
+      BLACKLIST="/tmp/blacklist"
+      STAMP="/tmp/stamp"
+      PROTOS="tls quic tcp"
+      MAX_PARALLEL=16
+      RETRY_SECONDS=60
+
+      WORK=""
+
+      log() {
+          echo "$$(date -u '+%Y-%m-%d %H:%M:%S') $$*"
+      }
+
+      if [ -z "$$YGGPEERS_INSTANCES" ]; then
+          log "YGGPEERS_INSTANCES is empty: public peers discovery is off"
+          exit 0
+      fi
+
+      apk add --no-cache curl jq socat > /dev/null || exit 1
+
+      # ----------------------------------------------------------------------------
+      # URI helpers
+      # ----------------------------------------------------------------------------
+
+      # Prints the bare host of a URI: scheme, ?query, /path and :port are stripped,
+      # IPv6 brackets removed
+      uri_host() {
+          local rest="$${1#*://}"
+          rest="$${rest%%\?*}"
+          rest="$${rest%%/*}"
+          case "$$rest" in
+              \[*) rest="$${rest#\[}"; echo "$${rest%%\]*}" ;;
+              *) echo "$${rest%%:*}" ;;
+          esac
+      }
+
+      # Prints host:port of a URI with IPv6 brackets kept. Used to compare a URI
+      # with the 'remote' strings reported by the admin socket.
+      uri_hostport() {
+          local rest="$${1#*://}"
+          rest="$${rest%%\?*}"
+          echo "$${rest%%/*}"
+      }
+
+      # Returns 0 if the URI host is an IPv6 literal (it is written in [...])
+      uri_is_v6() {
+          case "$$(uri_hostport "$$1")" in
+              \[*) return 0 ;;
+          esac
+          return 1
+      }
+
+      # Prints the preference rank of the URI scheme: tls=1, quic=2, tcp=3 (lower wins)
+      uri_proto_rank() {
+          case "$${1%%://*}" in
+              tls) echo 1 ;;
+              quic) echo 2 ;;
+              tcp) echo 3 ;;
+              *) echo 9 ;;
+          esac
+      }
+
+      # Returns 0 if the http(s) URL $$1 points into Yggdrasil: an IPv6 literal from
+      # 200::/7 or a <public key>.pk.ygg name (resolved by yggstack itself)
+      is_ygg_url() {
+          case "$$1" in
+              http://\[[23][0-9a-fA-F][0-9a-fA-F]:* | https://\[[23][0-9a-fA-F][0-9a-fA-F]:*) return 0 ;;
+              http://*.pk.ygg | http://*.pk.ygg[:/]* | https://*.pk.ygg | https://*.pk.ygg[:/]*) return 0 ;;
+          esac
+          return 1
+      }
+
+      # ----------------------------------------------------------------------------
+      # Admin socket
+      # ----------------------------------------------------------------------------
+
+      # Sends request $$1 with the JSON arguments $$2 to the admin socket, prints the response
+      ygg_admin() {
+          local args="$${2:-}"
+          [ -n "$$args" ] || args='{}'
+          printf '{"request":"%s","arguments":%s}' "$$1" "$$args" \
+              | socat -t 10 -T 15 - "UNIX-CONNECT:$$ADMIN_SOCK" 2>/dev/null
+      }
+
+      # Returns 0 if the node answers on its admin socket
+      ygg_alive() {
+          ygg_admin getself | jq -e '.status == "success"' > /dev/null 2>&1
+      }
+
+      # Runs addpeer or removepeer ($$1) for the URI ($$2); a failure is logged, not fatal
+      ygg_peer_op() {
+          local op="$$1" uri="$$2" args
+          args=$$(jq -nc --arg uri "$$uri" '{uri: $$uri}')
+          ygg_admin "$$op" "$$args" | jq -e '.status == "success"' > /dev/null 2>&1 \
+              || log "Warning: $$op $$uri failed"
+      }
+
+      # Prints the 'remote' of every peer that is up, one per line
+      ygg_up_peers() {
+          ygg_admin getpeers | jq -r '.response.peers[]? | select(.up) | .remote' 2>/dev/null
+      }
+
+      # Returns 0 if peer URI $$1 is among the up peers listed in file $$2. Tries an
+      # exact match first, then host:port: the socket may report the URI without
+      # the ?query.
+      peer_is_up() {
+          local uri="$$1" upfile="$$2" hp remote
+          grep -qxF "$$uri" "$$upfile" && return 0
+          hp=$$(uri_hostport "$$uri")
+          while read -r remote; do
+              [ "$$(uri_hostport "$$remote")" = "$$hp" ] && return 0
+          done < "$$upfile"
+          return 1
+      }
+
+      current_auto_peers() {
+          cat "$$AUTO_PEERS" 2>/dev/null
+      }
+
+      # Replaces the auto peers with the URIs read from stdin
+      write_auto_peers() {
+          grep -v '^$$' > "$$AUTO_PEERS.new"
+          mv "$$AUTO_PEERS.new" "$$AUTO_PEERS"
+      }
+
+      # ----------------------------------------------------------------------------
+      # Decision
+      # ----------------------------------------------------------------------------
+
+      # Returns 0 when the last selection is older than YGGPEERS_RERANK_INTERVAL days.
+      # Without a stamp (first run after a container start) it is created now and
+      # nothing is due yet.
+      rerank_due() {
+          local last
+          last=$$(cat "$$STAMP" 2>/dev/null)
+          case "$$last" in
+              '' | *[!0-9]*) date +%s > "$$STAMP"; return 1 ;;
+          esac
+          [ $$(($$(date +%s) - last)) -ge $$((YGGPEERS_RERANK_INTERVAL * 86400)) ]
+      }
+
+      # Checks the current auto peers against the admin socket. Returns 1 if all are
+      # up. A peer that is not up gets one more chance after 30 s; peers still down
+      # are blacklisted and the function returns 0, meaning "reselect".
+      down_peers_to_blacklist() {
+          local upfile="$$WORK/up" uri down
+          ygg_up_peers > "$$upfile"
+          down=""
+          for uri in $$(current_auto_peers); do
+              peer_is_up "$$uri" "$$upfile" || down="$$down $$uri"
+          done
+          [ -n "$$down" ] || return 1
+          sleep 30
+          ygg_up_peers > "$$upfile"
+          down=""
+          for uri in $$(current_auto_peers); do
+              peer_is_up "$$uri" "$$upfile" || down="$$down $$uri"
+          done
+          [ -n "$$down" ] || return 1
+          for uri in $$down; do
+              echo "$$uri" >> "$$BLACKLIST"
+              log "Peer is down, blacklisted: $$uri"
+          done
+          return 0
+      }
+
+      # ----------------------------------------------------------------------------
+      # Candidate selection
+      # ----------------------------------------------------------------------------
+
+      # Downloads the up, non-network peers from instance $$1 and prints their tls,
+      # quic and tcp URIs
+      fetch_instance() {
+          local base="$$1" uri proto
+          set -- -fsS -m 20
+          if is_ygg_url "$$base"; then
+              # socks5h: yggstack resolves <key>.pk.ygg names itself
+              set -- "$$@" --proxy "socks5h://127.0.0.1:$$YGG_SOCKS_PORT"
+          fi
+          curl "$$@" "$$base/api/v1/peers?status=up&is_network=false" 2>/dev/null \
+              | jq -r '.peers[]?.uri // empty' 2>/dev/null \
+              | while read -r uri; do
+                  for proto in $$PROTOS; do
+                      case "$$uri" in "$$proto"://*) echo "$$uri" ;; esac
+                  done
+              done
+      }
+
+      # Fetches every instance into $$WORK/inst.N (sorted, unique). Prints R, the
+      # number of instances that returned at least one URI. An unreachable instance
+      # simply counts as absent.
+      fetch_instances() {
+          local base n=0 r=0
+          for base in $$YGGPEERS_INSTANCES; do
+              n=$$((n + 1))
+              while [ "$${base%/}" != "$$base" ]; do base="$${base%/}"; done
+              fetch_instance "$$base" | sort -u > "$$WORK/inst.$$n"
+              if [ -s "$$WORK/inst.$$n" ]; then
+                  r=$$((r + 1))
+              else
+                  log "Instance returned no peers: $$base" >&2
+              fi
+          done
+          echo "$$r"
+      }
+
+      # Majority vote. $$1 is R. Prints the URIs present in at least floor(R/2)+1 of
+      # the per-instance files.
+      majority_uris() {
+          local need=$$(($$1 / 2 + 1))
+          cat "$$WORK"/inst.* | sort | uniq -c | awk -v need="$$need" '$$1 >= need { print $$2 }'
+      }
+
+      # Hosts that must not be picked: this node itself and the static peers
+      excluded_hosts() {
+          local peer
+          uri_host "x://$$YGG_ADDR"
+          for peer in $$YGG_PEERS; do
+              uri_host "$$peer"
+          done
+      }
+
+      # Reads URIs from stdin, prints one URI per host. When a host offers several
+      # protocols the best one wins (tls > quic > tcp). Excluded hosts are dropped,
+      # and IPv6 literals too when there is no IPv6 default route.
+      dedupe_by_host() {
+          local have_v6=0 uri host
+          [ -n "$$(ip -6 route show default 2>/dev/null)" ] && have_v6=1
+          excluded_hosts | tr 'A-Z' 'a-z' > "$$WORK/excluded"
+          while read -r uri; do
+              if uri_is_v6 "$$uri" && [ "$$have_v6" = "0" ]; then
+                  continue
+              fi
+              host=$$(uri_host "$$uri" | tr 'A-Z' 'a-z')
+              grep -qxF "$$host" "$$WORK/excluded" && continue
+              echo "$$(uri_proto_rank "$$uri") $$host $$uri"
+          done | sort -k1,1n | awk '!seen[$$2]++ { print $$3 }'
+      }
+
+      # Prints the lines of file $$2 that are not in file $$1 (set difference)
+      lines_not_in() {
+          awk 'FILENAME == ARGV[1] { seen[$$0] = 1; next } !($$0 in seen)' "$$1" "$$2"
+      }
+
+      # Reads URIs from stdin and removes the blacklisted ones. $$1 is the target:
+      # when the blacklist would leave fewer candidates than that, it is ignored.
+      apply_blacklist() {
+          local target="$$1" all="$$WORK/all" kept="$$WORK/kept"
+          cat > "$$all"
+          touch "$$BLACKLIST"
+          lines_not_in "$$BLACKLIST" "$$all" > "$$kept"
+          if [ "$$(wc -l < "$$kept")" -lt "$$target" ]; then
+              cat "$$all"
+          else
+              cat "$$kept"
+          fi
+      }
+
+      # Pings the host of URI $$1 (3 probes, 2 s each) and writes "avg_rtt uri" to
+      # file $$2. A host that does not answer gets 999999: it stays in the list but is
+      # ranked last.
+      ping_rtt() {
+          local uri="$$1" out="$$2" host rtt
+          host=$$(uri_host "$$uri")
+          if uri_is_v6 "$$uri"; then
+              rtt=$$(ping -6 -c 3 -W 2 -q "$$host" 2>/dev/null | sed -n 's|.*= [0-9.]*/\([0-9.]*\)/.*|\1|p')
+          else
+              rtt=$$(ping -c 3 -W 2 -q "$$host" 2>/dev/null | sed -n 's|.*= [0-9.]*/\([0-9.]*\)/.*|\1|p')
+          fi
+          [ -n "$$rtt" ] || rtt=999999
+          echo "$$rtt $$uri" > "$$out"
+      }
+
+      # Reads URIs from stdin, prints "rtt uri" lines sorted by rtt, best first
+      rank_by_ping() {
+          local dir="$$WORK/ping" uri n=0 running=0
+          mkdir -p "$$dir"
+          while read -r uri; do
+              n=$$((n + 1))
+              ping_rtt "$$uri" "$$dir/$$n" &
+              running=$$((running + 1))
+              if [ "$$running" -ge "$$MAX_PARALLEL" ]; then
+                  wait
+                  running=0
+              fi
+          done
+          wait
+          cat "$$dir"/* 2>/dev/null | sort -n
+      }
+
+      # ----------------------------------------------------------------------------
+      # Apply
+      # ----------------------------------------------------------------------------
+
+      # Switches the running node and ./ygg_state/auto_peers to the URIs in file $$1.
+      # Existing links are untouched.
+      apply_peers() {
+          local new="$$1" old="$$WORK/old" uri
+          current_auto_peers | sort -u > "$$old"
+          sort -u "$$new" > "$$new.sorted"
+          for uri in $$(lines_not_in "$$new.sorted" "$$old"); do
+              ygg_peer_op removepeer "$$uri"
+          done
+          for uri in $$(lines_not_in "$$old" "$$new.sorted"); do
+              ygg_peer_op addpeer "$$uri"
+          done
+          write_auto_peers < "$$new"
+      }
+
+      # ----------------------------------------------------------------------------
+      # Main
+      # ----------------------------------------------------------------------------
+
+      # One run. Returns 0 when done (next run in YGGPEERS_CHECK_INTERVAL minutes),
+      # 1 when it should be retried soon.
+      run_once() {
+          local static=0 target r ranked peer
+
+          for peer in $$YGG_PEERS; do static=$$((static + 1)); done
+          target=$$((YGGPEERS_COUNT - static))
+          if [ "$$target" -le 0 ]; then
+              [ -s "$$AUTO_PEERS" ] && apply_peers /dev/null
+              log "YGG_PEERS already has $$static peer(s), YGGPEERS_COUNT is $$YGGPEERS_COUNT: no public peers needed"
+              return 0
+          fi
+
+          ygg_alive || { log "Node is not answering on the admin socket"; return 1; }
+
+          if rerank_due; then
+              # Spread the periodic re-rank so that nodes do not hit the API together
+              sleep $$(($$(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 601))
+          elif [ "$$(current_auto_peers | wc -l)" -eq "$$target" ]; then
+              down_peers_to_blacklist || return 0
+          fi
+
+          r=$$(fetch_instances)
+          if [ "$$r" -eq 0 ]; then
+              log "No yggpeers instance returned peers, keeping the current peers"
+              return 1
+          fi
+
+          majority_uris "$$r" | dedupe_by_host | apply_blacklist "$$target" > "$$WORK/candidates"
+          ranked=$$(rank_by_ping < "$$WORK/candidates" | head -n "$$target")
+          if [ -z "$$ranked" ]; then
+              log "No usable candidates, keeping the current peers"
+              return 1
+          fi
+
+          echo "$$ranked" | cut -d' ' -f2- > "$$WORK/chosen"
+          log "Selected $$(echo "$$ranked" | wc -l) of $$target peer(s), $$r instance(s) reachable:"
+          echo "$$ranked" | while read -r rtt uri; do
+              log "  $$uri rtt=$${rtt}ms"
+          done
+
+          apply_peers "$$WORK/chosen"
+          date +%s > "$$STAMP"
+          return 0
+      }
+
+      log "Public peers discovery: instances '$$YGGPEERS_INSTANCES', $$YGGPEERS_COUNT peer(s) in total, check every $$YGGPEERS_CHECK_INTERVAL min"
+
+      # Cold start: give the static peers up to 30 s to come up, so that the
+      # instances inside Yggdrasil are reachable on the first run
+      if [ -n "$$YGG_PEERS" ]; then
+          i=0
+          while [ "$$i" -lt 30 ] && [ -z "$$(ygg_up_peers)" ]; do
+              i=$$((i + 1))
+              sleep 1
+          done
+      fi
+
+      while :; do
+          WORK=$$(mktemp -d)
+          if run_once; then
+              delay=$$((YGGPEERS_CHECK_INTERVAL * 60))
+          else
+              delay=$$RETRY_SECONDS
+          fi
+          rm -rf "$$WORK"
+          sleep "$$delay"
+      done
+
+  addresses:
+    content: |
+      #!/bin/sh
+      # Prints ready-to-use peer URIs of this node, one per line, and saves them to
+      # ./addresses.txt:
+      #   YGGDRASIL_PEER <tls|quic|tcp|wss> <uri>
+      #   YGGDRASIL_NODE <public_key|address> <value>
+      set -eu
+
+      ADMIN_SOCK="/run/yggdrasil/admin.sock"
+
+      apk add --no-cache jq socat > /dev/null
+
+      i=0
+      until SELF=$$(printf '{"request":"getself","arguments":{}}' \
+              | socat -t 10 -T 15 - "UNIX-CONNECT:$$ADMIN_SOCK" 2>/dev/null) \
+          && printf '%s' "$$SELF" | jq -e '.status == "success"' > /dev/null 2>&1; do
+          i=$$((i + 1))
+          if [ "$$i" -gt 300 ]; then
+              echo "The node is not answering on $$ADMIN_SOCK" >&2
+              exit 1
+          fi
+          sleep 1
+      done
+      KEY=$$(printf '%s' "$$SELF" | jq -r '.response.key')
+      ADDRESS=$$(printf '%s' "$$SELF" | jq -r '.response.address')
+
+      HOST="$$YGG_ADDR"
+      case "$$HOST" in
+          *:*) HOST="[$$HOST]" ;;
+      esac
+      [ "$$YGG_PORT_WSS" = 443 ] && WSS_HOST="$$HOST" || WSS_HOST="$$HOST:$$YGG_PORT_WSS"
+
+      {
+          [ -z "$$YGG_PORT_TLS" ] || echo "YGGDRASIL_PEER tls tls://$$HOST:$$YGG_PORT_TLS"
+          [ -z "$$YGG_PORT_QUIC" ] || echo "YGGDRASIL_PEER quic quic://$$HOST:$$YGG_PORT_QUIC"
+          [ -z "$$YGG_PORT_TCP" ] || echo "YGGDRASIL_PEER tcp tcp://$$HOST:$$YGG_PORT_TCP"
+          echo "YGGDRASIL_PEER wss wss://$$WSS_HOST$$YGG_WS_PATH"
+          echo "YGGDRASIL_NODE public_key $$KEY"
+          echo "YGGDRASIL_NODE address $$ADDRESS"
+      } | tee /deploy/addresses.txt
+
+volumes:
+  ygg_config:
+  ygg_run:
+  caddy_data:
+  caddy_config:
