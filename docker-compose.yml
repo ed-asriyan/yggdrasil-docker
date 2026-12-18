@@ -22,7 +22,7 @@ x-environment: &environment
 services:
   # 0. Validates .env, keeps the private key and generates the node configuration
   init:
-    image: alpine:3.23
+    image: alpine:3.24
     environment: *environment
     configs:
       - source: init
@@ -69,7 +69,7 @@ services:
 
   # 3. Public peers discovery from yggpeers instances (YGGPEERS_INSTANCES)
   peers:
-    image: alpine:3.23
+    image: alpine:3.24
     network_mode: host
     depends_on:
       yggdrasil:
@@ -89,7 +89,7 @@ services:
   #   YGGDRASIL_NODE <public_key|address> <value>
   # Printed to the logs (docker compose logs addresses) and saved to ./addresses.txt
   addresses:
-    image: alpine:3.23
+    image: alpine:3.24
     depends_on:
       yggdrasil:
         condition: service_started
